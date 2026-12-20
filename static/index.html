@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content =
+        localStorage.getItem("color-scheme") ?? "light dark";
+    } catch (e) {}
+  </script>
+  <title>Campus Break — Student Workspace</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">CB</div>
+        <div>
+          <h1 class="brand-title">Campus Break</h1>
+          <p class="brand-sub">Student Break-Slot Ordering &amp; Timetable</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="db-status" class="status-pill status-checking" title="Database connection status">
+          Checking DB...
+        </span>
+
+        <div id="user-pill" class="user-pill" hidden>
+          <span id="user-pill-name" class="user-pill-name"></span>
+          <button id="btn-logout" type="button" class="btn btn-sm btn-secondary">Sign Out</button>
+        </div>
+
+        <button
+          id="theme-toggle"
+          type="button"
+          class="theme-toggle"
+          aria-label="Toggle color theme"
+        >
+          <span class="theme-icon theme-icon-sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+          </span>
+          <span class="theme-icon theme-icon-moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </span>
+          <span class="theme-label-light">Light Mode</span>
+          <span class="theme-label-dark">Dark Mode</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <section id="db-alert" class="alert alert-warning" hidden>
+      <strong>MySQL Database Not Ready:</strong>
+      <span id="db-alert-msg">Could not connect to database <code>swiggy</code>.</span>
+      Create the database and tables in MySQL, then refresh this page.
+    </section>
+
+    <!-- AUTH VIEW: LOGIN & NEW STUDENT SIGNUP -->
+    <section id="auth-view" class="auth-view">
+      <div class="auth-card card">
+        <div class="auth-header">
+          <h2>Student Portal</h2>
+          <p class="muted">Sign in with your username or email, or create a new student account.</p>
+        </div>
+
+        <div class="auth-tabs" role="tablist" aria-label="Account Access">
+          <button type="button" class="auth-tab active" role="tab" aria-selected="true" data-auth-mode="login">
+            Sign In
+          </button>
+          <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-mode="register">
+            New User
+          </button>
+        </div>
+
+        <form id="login-form" class="form-stack">
+          <div class="field">
+            <label for="login-identifier">Username or Email</label>
+            <input
+              id="login-identifier"
+              type="text"
+              autocomplete="username"
+              placeholder="e.g. ananya.s@snuchennai.edu.in or Ananya Sharma"
+              required
+            >
+          </div>
+          <div class="field">
+            <label for="login-pass">Password</label>
+            <input
+              id="login-pass"
+              type="password"
+              autocomplete="current-password"
+              placeholder="Enter your password"
+              required
+            >
+          </div>
+          <button type="submit" class="btn btn-primary">Sign In to Dashboard</button>
+        </form>
+
+        <form id="register-form" class="form-stack" hidden>
+          <div class="field">
+            <label for="reg-name">Full Name (Username)</label>
+            <input id="reg-name" type="text" autocomplete="name" placeholder="e.g. Aarav Sharma" required>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="reg-email">College Email</label>
+              <input id="reg-email" type="email" autocomplete="email" placeholder="aarav@college.edu" required>
+            </div>
+            <div class="field">
+              <label for="reg-mob">Mobile Number</label>
+              <input id="reg-mob" type="tel" autocomplete="tel" placeholder="9876543210" required>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="reg-college">College</label>
+              <select id="reg-college" required>
+                <option value="">Select college...</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="reg-pass">Password</label>
+              <input id="reg-pass" type="password" autocomplete="new-password" minlength="4" placeholder="Min 4 characters" required>
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary">Create Student Account</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- STUDENT DASHBOARD (3 SEPARATE FOOTER PAGES) -->
+    <section id="dashboard-view" class="dashboard-view" hidden>
+      <div id="page-stage" class="page-stage">
+        <!-- PAGE 1: RESTAURANT BOOKING & ORDER -->
+        <section
+          id="page-order"
+          class="app-window page-view"
+          data-page-id="order"
+          aria-labelledby="win-order-title"
+        >
+          <header class="window-titlebar">
+            <div class="window-title-group">
+              <span class="window-dot" aria-hidden="true"></span>
+              <h2 id="win-order-title" class="window-title" tabindex="-1">Restaurant Booking &amp; Order</h2>
+            </div>
+            <span class="window-page-badge">Page 1 of 3</span>
+          </header>
+
+          <div class="window-body">
+            <section class="slots-strip" aria-label="Day Break Timings">
+              <div class="slots-strip-header">
+                <div>
+                  <h3>Breaks &amp; Delivery Slots</h3>
+                  <p id="booking-breaks-sub" class="muted small">Automatically fetched from your timetable for the selected day.</p>
+                </div>
+                <div class="slots-day-picker">
+                  <label for="booking-day-select" class="small muted">Day</label>
+                  <select id="booking-day-select" aria-label="Select day for break timings"></select>
+                </div>
+              </div>
+              <div id="slots-grid" class="slots-grid"></div>
+            </section>
+
+            <div class="order-layout">
+              <div class="menu-column">
+                <div class="panel-header">
+                  <div>
+                    <h3>Campus Restaurants &amp; Menu</h3>
+                    <p class="muted">Pick a meal from partner restaurants and book a break slot.</p>
+                  </div>
+                  <div class="filters">
+                    <input id="menu-search" type="search" placeholder="Search food or category..." aria-label="Search menu">
+                    <select id="restaurant-filter" aria-label="Filter by restaurant">
+                      <option value="">All Restaurants</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="menu-grid" class="menu-grid">
+                  <div class="empty-state">Loading menu...</div>
+                </div>
+              </div>
+
+              <aside class="checkout-column">
+                <div class="card checkout-card">
+                  <h3>Break-Slot Booking</h3>
+                  <p class="muted small">Flat &#8377;<span id="runner-fee-display">15.00</span> student runner fee per order.</p>
+
+                  <form id="order-form" class="form-stack">
+                    <div class="field">
+                      <label for="order-food">Food Item</label>
+                      <select id="order-food" required>
+                        <option value="">Select food item...</option>
+                      </select>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field">
+                        <label for="order-qty">Quantity</label>
+                        <input id="order-qty" type="number" min="1" max="20" value="1" required>
+                      </div>
+                      <div class="field">
+                        <label for="order-slot">Break Slot</label>
+                        <select id="order-slot" required></select>
+                      </div>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field">
+                        <label for="order-zone">Drop Zone</label>
+                        <select id="order-zone" required></select>
+                      </div>
+                      <div class="field">
+                        <label for="order-test-time">Test Time (optional)</label>
+                        <input id="order-test-time" type="time" title="Override current time to test slot cutoffs">
+                      </div>
+                    </div>
+
+                    <div class="btn-row">
+                      <button type="button" id="btn-preview-order" class="btn btn-secondary">Preview Bill</button>
+                      <button type="submit" class="btn btn-primary">Book &amp; Order</button>
+                    </div>
+                  </form>
+
+                  <div id="order-summary" class="summary-box" hidden></div>
+                </div>
+              </aside>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 2: MY TIMETABLE -->
+        <section
+          id="page-timetable"
+          class="app-window page-view"
+          data-page-id="timetable"
+          aria-labelledby="win-timetable-title"
+          hidden
+        >
+          <header class="window-titlebar">
+            <div class="window-title-group">
+              <span class="window-dot" aria-hidden="true"></span>
+              <h2 id="win-timetable-title" class="window-title" tabindex="-1">My Timetable</h2>
+            </div>
+            <span class="window-page-badge">Page 2 of 3</span>
+          </header>
+
+          <div class="window-body">
+            <div class="timetable-layout">
+              <div class="timetable-list-wrap">
+                <div class="card import-card">
+                  <div class="import-head">
+                    <div>
+                      <h3>Import Timetable Photo or PDF</h3>
+                      <p class="muted small">Drop an image or PDF of your timetable to auto-detect classes and break timings.</p>
+                    </div>
+                    <div class="import-head-actions">
+                      <button type="button" id="btn-load-sample-tt" class="btn btn-sm btn-secondary">Load Sample Timetable</button>
+                      <span id="tt-import-status" class="status-pill" hidden>Scanning...</span>
+                    </div>
+                  </div>
+
+                  <label id="tt-dropzone" class="dropzone" for="tt-file-input">
+                    <input id="tt-file-input" type="file" accept=".pdf,image/*" hidden>
+                    <span class="dropzone-title">Drop timetable photo or PDF here</span>
+                    <span class="dropzone-sub">or click to browse (.png, .jpg, .pdf)</span>
+                  </label>
+
+                  <div id="tt-import-preview" class="import-preview" hidden>
+                    <div id="tt-import-summary" class="advice-banner"></div>
+                    <div id="tt-import-items" class="import-items"></div>
+                    <div class="btn-row">
+                      <button type="button" id="btn-discard-import" class="btn btn-secondary">Discard</button>
+                      <button type="button" id="btn-save-import" class="btn btn-primary">Save Selected to Timetable</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="timetable-slot-advice" class="advice-banner" hidden></div>
+                <div id="timetable-list" class="timetable-days">
+                  <div class="empty-state">No timetable entries yet.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 3: MY ORDERS -->
+        <section
+          id="page-orders"
+          class="app-window page-view"
+          data-page-id="orders"
+          aria-labelledby="win-orders-title"
+          hidden
+        >
+          <header class="window-titlebar">
+            <div class="window-title-group">
+              <span class="window-dot" aria-hidden="true"></span>
+              <h2 id="win-orders-title" class="window-title" tabindex="-1">My Orders</h2>
+            </div>
+            <span class="window-page-badge">Page 3 of 3</span>
+          </header>
+
+          <div class="window-body">
+            <div class="panel-header">
+              <div>
+                <h3>My Break-Slot Bookings</h3>
+                <p class="muted">Track your active food deliveries and cancel placed orders if needed.</p>
+              </div>
+              <button id="btn-refresh-orders" type="button" class="btn btn-sm btn-secondary">Refresh</button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Order #</th>
+                    <th>Item &amp; Restaurant</th>
+                    <th>Qty</th>
+                    <th>Slot &amp; Drop Zone</th>
+                    <th>Total</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="orders-tbody">
+                  <tr><td colspan="7" class="empty-cell">No orders yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- FOOTER NAVIGATION (3 SEPARATE PAGES) -->
+      <footer class="footer-nav-wrap">
+        <nav id="window-dock" class="window-dock" aria-label="Student Pages">
+          <a href="#order" class="dock-item is-active" data-page-link="order" aria-current="page">
+            <span class="dock-indicator" aria-hidden="true"></span>
+            <span>Restaurant Booking</span>
+          </a>
+          <a href="#timetable" class="dock-item" data-page-link="timetable">
+            <span class="dock-indicator" aria-hidden="true"></span>
+            <span>My Timetable</span>
+          </a>
+          <a href="#orders" class="dock-item" data-page-link="orders">
+            <span class="dock-indicator" aria-hidden="true"></span>
+            <span>My Orders</span>
+          </a>
+        </nav>
+      </footer>
+    </section>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

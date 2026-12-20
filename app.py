@@ -1,0 +1,377 @@
+import base64
+from datetime import date, datetime, time
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+import mysql.connector
+
+from db import get_connection, get_restaurants
+from timetable_parser import detect_break_timings, parse_timetable_file, parse_timetable_text
+from campus_break import (
+    BREAK_SLOTS,
+    DAYS_OF_WEEK,
+    DROP_ZONES,
+    ENTRY_TYPES,
+    RUNNER_FEE,
+    add_timetable_entry,
+    cancel_campus_order,
+    clear_student_timetable,
+    delete_timetable_entry,
+    get_colleges,
+    get_full_menu,
+    get_orders,
+    get_timetable,
+    login_student,
+    place_campus_order,
+    preview_campus_order,
+    signup_student,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+}
+
+
+class CustomJSONEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, Decimal):
+            return float(obj)
+        if isinstance(obj, (datetime, date, time)):
+            return obj.isoformat()
+        return super().default(obj)
+
+
+def _parse_optional_time(raw_time):
+    if not raw_time:
+        return None
+    try:
+        return datetime.strptime(str(raw_time).strip(), "%H:%M").time()
+    except ValueError:
+        return None
+
+
+def _check_db_health():
+    try:
+        conn = get_connection()
+        conn.close()
+        return True, None
+    except mysql.connector.Error as err:
+        return False, err.msg
+
+
+class CampusBreakHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        print(f"[{self.log_date_time_string()}] {format % args}")
+
+    def _send_json(self, status_code, payload):
+        body = json.dumps(payload, cls=CustomJSONEncoder).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _serve_static(self, rel_path):
+        target = (STATIC_DIR / rel_path).resolve()
+        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+            self._send_json(404, {"ok": False, "error": "Not found"})
+            return
+        content = target.read_bytes()
+        mime = MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
+        if path == "/" or path == "/index.html":
+            return self._serve_static("index.html")
+        if path in ("/styles.css", "/app.js"):
+            return self._serve_static(path.lstrip("/"))
+
+        try:
+            if path == "/api/meta":
+                db_ok, db_err = _check_db_health()
+                slots = [
+                    {
+                        "slot_id": sid,
+                        "label": info["label"],
+                        "cutoff": info["cutoff"].strftime("%H:%M"),
+                        "window": info["window"],
+                    }
+                    for sid, info in BREAK_SLOTS.items()
+                ]
+                return self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "db_connected": db_ok,
+                        "db_error": db_err,
+                        "slots": slots,
+                        "drop_zones": DROP_ZONES,
+                        "days_of_week": DAYS_OF_WEEK,
+                        "entry_types": ENTRY_TYPES,
+                        "runner_fee": RUNNER_FEE,
+                    },
+                )
+
+            if path == "/api/colleges":
+                return self._send_json(200, {"ok": True, "colleges": get_colleges()})
+
+            if path == "/api/restaurants":
+                return self._send_json(200, {"ok": True, "restaurants": get_restaurants()})
+
+            if path == "/api/menu":
+                rest_id = query.get("restaurant_id", [None])[0]
+                rid = int(rest_id) if rest_id else None
+                return self._send_json(200, {"ok": True, "menu": get_full_menu(rid)})
+
+            if path == "/api/orders":
+                stu_id = query.get("stu_id", [None])[0]
+                sid = int(stu_id) if stu_id else None
+                return self._send_json(200, {"ok": True, "orders": get_orders(sid)})
+
+            if path == "/api/timetable":
+                stu_id = query.get("stu_id", [None])[0]
+                sid = int(stu_id) if stu_id else None
+                return self._send_json(200, {"ok": True, "timetable": get_timetable(sid)})
+
+            return self._send_json(404, {"ok": False, "error": "Endpoint not found"})
+        except mysql.connector.Error as err:
+            return self._send_json(503, {"ok": False, "error": f"Database error: {err.msg}"})
+        except ValueError:
+            return self._send_json(400, {"ok": False, "error": "Invalid query parameter"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            data = self._read_json_body()
+        except json.JSONDecodeError:
+            return self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+
+        try:
+            if path == "/api/students":
+                res = signup_student(
+                    data.get("name", ""),
+                    data.get("email", ""),
+                    data.get("mob_no", ""),
+                    data.get("college_name", ""),
+                    data.get("password", ""),
+                )
+                return self._send_json(201 if res["ok"] else 400, res)
+
+            if path == "/api/login":
+                res = login_student(data.get("email", ""), data.get("password", ""))
+                return self._send_json(200 if res["ok"] else 401, res)
+
+            if path == "/api/timetable":
+                res = add_timetable_entry(
+                    stu_id=int(data.get("stu_id", 0)),
+                    day_of_week=data.get("day_of_week", ""),
+                    subject_name=data.get("subject_name", ""),
+                    start_time=data.get("start_time", ""),
+                    end_time=data.get("end_time", ""),
+                    location=data.get("location", ""),
+                    entry_type=data.get("entry_type", "Lecture"),
+                )
+                return self._send_json(201 if res["ok"] else 400, res)
+
+            if path == "/api/timetable/delete":
+                res = delete_timetable_entry(int(data.get("entry_id", 0)))
+                return self._send_json(200 if res["ok"] else 400, res)
+
+            if path == "/api/timetable/clear":
+                stu_id = int(data.get("stu_id", 0))
+                if not stu_id:
+                    return self._send_json(400, {"ok": False, "error": "stu_id is required."})
+                res = clear_student_timetable(stu_id)
+                return self._send_json(200 if res["ok"] else 400, res)
+
+            if path == "/api/timetable/import":
+                filename = data.get("filename", "")
+                b64_data = data.get("content_base64", "")
+                if not b64_data:
+                    return self._send_json(400, {"ok": False, "error": "No file data provided."})
+                if "," in b64_data and b64_data.startswith("data:"):
+                    b64_data = b64_data.split(",", 1)[1]
+                try:
+                    raw_bytes = base64.b64decode(b64_data)
+                except Exception:
+                    return self._send_json(400, {"ok": False, "error": "Invalid base64 file encoding."})
+
+                parsed_tt = parse_timetable_file(filename, raw_bytes)
+                return self._send_json(200, {"ok": True, **parsed_tt})
+
+            if path == "/api/timetable/bulk":
+                stu_id = int(data.get("stu_id", 0))
+                entries = data.get("entries", [])
+                if not stu_id or not isinstance(entries, list) or not entries:
+                    return self._send_json(400, {"ok": False, "error": "stu_id and non-empty entries list are required."})
+
+                saved = 0
+                errors = []
+                for item in entries:
+                    res = add_timetable_entry(
+                        stu_id=stu_id,
+                        day_of_week=item.get("day_of_week", ""),
+                        subject_name=item.get("subject_name", ""),
+                        start_time=item.get("start_time", ""),
+                        end_time=item.get("end_time", ""),
+                        location=item.get("location", ""),
+                        entry_type=item.get("entry_type", "Lecture"),
+                    )
+                    if res.get("ok"):
+                        saved += 1
+                    else:
+                        errors.append(res.get("error", "Failed to save entry"))
+
+                return self._send_json(
+                    201 if saved > 0 else 400,
+                    {
+                        "ok": saved > 0,
+                        "saved": saved,
+                        "errors": errors,
+                        "message": f"Saved {saved} timetable entries!",
+                    },
+                )
+
+            if path == "/api/timetable/sample":
+                stu_id = int(data.get("stu_id", 0))
+                if not stu_id:
+                    return self._send_json(400, {"ok": False, "error": "stu_id is required."})
+
+                sample_text = "\n".join([
+                    "Monday 09:00 - 10:15 Data Structures",
+                    "Monday 11:00 - 12:30 Database Systems Lab",
+                    "Monday 13:00 - 14:00 Lunch Break",
+                    "Monday 14:00 - 15:30 Operating Systems",
+                    "Tuesday 09:00 - 10:15 Computer Networks",
+                    "Tuesday 11:00 - 12:45 Software Engineering",
+                    "Tuesday 13:00 - 14:00 Lunch Break",
+                    "Tuesday 17:00 - 19:00 Evening Break",
+                    "Wednesday 09:00 - 10:15 Machine Learning",
+                    "Wednesday 11:00 - 12:30 Web Technologies Lab",
+                    "Wednesday 13:00 - 14:00 Lunch Break",
+                    "Thursday 09:15 - 10:15 Discrete Mathematics",
+                    "Thursday 11:00 - 12:30 Cloud Computing",
+                    "Thursday 13:00 - 14:00 Lunch Break",
+                    "Friday 09:00 - 10:15 Artificial Intelligence",
+                    "Friday 11:00 - 12:30 Compiler Design",
+                    "Friday 13:00 - 14:00 Lunch Break",
+                    "Saturday 10:00 - 11:30 Seminar",
+                    "Saturday 13:00 - 14:00 Lunch Break",
+                ])
+                entries = parse_timetable_text(sample_text)
+                breaks, matching_slots = detect_break_timings(entries)
+                to_save = entries + [b for b in breaks if b.get("source") == "Detected Gap"]
+
+                saved = 0
+                for item in to_save:
+                    res = add_timetable_entry(
+                        stu_id=stu_id,
+                        day_of_week=item["day_of_week"],
+                        subject_name=item["subject_name"],
+                        start_time=item["start_time"],
+                        end_time=item["end_time"],
+                        location=item.get("location", "AB-1"),
+                        entry_type=item["entry_type"],
+                    )
+                    if res.get("ok"):
+                        saved += 1
+
+                return self._send_json(
+                    201 if saved > 0 else 400,
+                    {
+                        "ok": saved > 0,
+                        "saved": saved,
+                        "breaks_count": len(breaks),
+                        "matching_slots": matching_slots,
+                        "message": f"Loaded sample timetable ({saved} entries, {len(breaks)} break timings detected)!",
+                    },
+                )
+
+            if path == "/api/orders/preview":
+                res = preview_campus_order(
+                    stu_id=int(data.get("stu_id", 0)),
+                    food_id=int(data.get("food_id", 0)),
+                    quantity=int(data.get("quantity", 0)),
+                    slot_id=int(data.get("slot_id", 0)),
+                    drop_zone=data.get("drop_zone", ""),
+                    current_time=_parse_optional_time(data.get("test_time")),
+                )
+                return self._send_json(200 if res["ok"] else 400, res)
+
+            if path == "/api/orders":
+                res = place_campus_order(
+                    stu_id=int(data.get("stu_id", 0)),
+                    food_id=int(data.get("food_id", 0)),
+                    quantity=int(data.get("quantity", 0)),
+                    slot_id=int(data.get("slot_id", 0)),
+                    drop_zone=data.get("drop_zone", ""),
+                    current_time=_parse_optional_time(data.get("test_time")),
+                )
+                return self._send_json(201 if res["ok"] else 400, res)
+
+            if path == "/api/orders/cancel":
+                res = cancel_campus_order(int(data.get("order_id", 0)))
+                return self._send_json(200 if res["ok"] else 400, res)
+
+            return self._send_json(404, {"ok": False, "error": "Endpoint not found"})
+        except mysql.connector.Error as err:
+            return self._send_json(503, {"ok": False, "error": f"Database error: {err.msg}"})
+        except (TypeError, ValueError):
+            return self._send_json(400, {"ok": False, "error": "Invalid numeric field in request"})
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        try:
+            if path == "/api/timetable":
+                entry_id = query.get("entry_id", [None])[0]
+                if not entry_id:
+                    return self._send_json(400, {"ok": False, "error": "entry_id is required"})
+                res = delete_timetable_entry(int(entry_id))
+                return self._send_json(200 if res["ok"] else 400, res)
+            return self._send_json(404, {"ok": False, "error": "Endpoint not found"})
+        except mysql.connector.Error as err:
+            return self._send_json(503, {"ok": False, "error": f"Database error: {err.msg}"})
+        except ValueError:
+            return self._send_json(400, {"ok": False, "error": "Invalid numeric field in request"})
+
+
+def run_server(host="127.0.0.1", port=8000):
+    server = ThreadingHTTPServer((host, port), CampusBreakHandler)
+    print(f"Campus Break Web App running at http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down server.")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    run_server()
