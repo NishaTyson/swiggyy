@@ -2,6 +2,7 @@ from datetime import datetime, time
 import hashlib
 import hmac
 import secrets
+import time as perf_time
 import mysql.connector
 from db import (
     add_restaurant,
@@ -9,6 +10,8 @@ from db import (
     get_menu_by_restaurant,
     get_restaurants,
     get_student_by_email,
+    record_perf_metric,
+    reference_cache,
     register_student,
 )
 
@@ -72,13 +75,22 @@ def _verify_password(password, stored_hash):
 
 
 def get_colleges():
+    cached = reference_cache.get("colleges")
+    if cached is not None:
+        record_perf_metric(cache_hit=True)
+        return cached
+
     conn = get_connection()
     cursor = conn.cursor(dictionary=True)
     try:
+        t0 = perf_time.perf_counter()
         cursor.execute(
             "SELECT College_ID, College_Name, College_Code, Address, City FROM College_Master ORDER BY College_ID"
         )
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+        record_perf_metric(sql_ms=(perf_time.perf_counter() - t0) * 1000)
+        reference_cache.set("colleges", rows)
+        return rows
     finally:
         cursor.close()
         conn.close()
@@ -99,6 +111,7 @@ def add_college(college_name, college_code, address, city):
             (college_name.strip(), college_code.strip().upper(), address.strip(), city.strip()),
         )
         conn.commit()
+        reference_cache.invalidate("colleges")
         return {
             "ok": True,
             "College_ID": cursor.lastrowid,
@@ -151,9 +164,16 @@ def get_students():
 
 
 def get_full_menu(restaurant_id=None):
+    cache_key = f"menu:{restaurant_id if restaurant_id is not None else 'all'}"
+    cached = reference_cache.get(cache_key)
+    if cached is not None:
+        record_perf_metric(cache_hit=True)
+        return cached
+
     conn = get_connection()
     cursor = conn.cursor(dictionary=True)
     try:
+        t0 = perf_time.perf_counter()
         query = """
             SELECT
                 m.Food_ID,
@@ -172,7 +192,10 @@ def get_full_menu(restaurant_id=None):
             params = (restaurant_id,)
         query += " ORDER BY r.Restaurant_ID, m.Food_ID"
         cursor.execute(query, params)
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+        record_perf_metric(sql_ms=(perf_time.perf_counter() - t0) * 1000)
+        reference_cache.set(cache_key, rows)
+        return rows
     finally:
         cursor.close()
         conn.close()
@@ -257,6 +280,7 @@ def add_menu_item(restaurant_id, food_name, category, price):
         )
         conn.commit()
         new_food_id = cursor.lastrowid
+        reference_cache.invalidate("menu")
         return {"ok": True, "Food_ID": new_food_id, "message": f"Added '{food_name.strip()}' to menu."}
     except mysql.connector.IntegrityError:
         return {"ok": False, "error": f"Restaurant_ID {restaurant_id} does not exist."}
@@ -267,42 +291,22 @@ def add_menu_item(restaurant_id, food_name, category, price):
         conn.close()
 
 
-def preview_campus_order(stu_id, food_id, quantity, slot_id, drop_zone, current_time=None):
-    try:
-        quantity = int(quantity)
-        slot_id = int(slot_id)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "Quantity and slot_id must be integers."}
+def _build_order_preview(cursor, stu_id, food_id, quantity, slot_id, drop_zone):
+    t0 = perf_time.perf_counter()
+    cursor.execute("SELECT Stu_ID, Name, College_Name FROM Student_Master WHERE Stu_ID = %s", (stu_id,))
+    student = cursor.fetchone()
 
-    if quantity <= 0:
-        return {"ok": False, "error": "Quantity must be at least 1."}
-
-    if drop_zone not in DROP_ZONES:
-        return {"ok": False, "error": f"Invalid drop zone. Choose from: {DROP_ZONES}"}
-
-    slot = BREAK_SLOTS.get(slot_id)
-    if not slot:
-        return {"ok": False, "error": f"Invalid slot_id. Choose from: {list(BREAK_SLOTS.keys())}"}
-
-    conn = get_connection()
-    cursor = conn.cursor(dictionary=True)
-    try:
-        cursor.execute("SELECT Stu_ID, Name, College_Name FROM Student_Master WHERE Stu_ID = %s", (stu_id,))
-        student = cursor.fetchone()
-
-        cursor.execute(
-            """
-            SELECT m.Food_ID, m.Food_Name, m.Price, r.Restaurant_ID, r.Restaurant_Name
-            FROM Menu_Master m
-            JOIN Restaurant_Master r ON m.Restaurant_ID = r.Restaurant_ID
-            WHERE m.Food_ID = %s
-            """,
-            (food_id,),
-        )
-        item = cursor.fetchone()
-    finally:
-        cursor.close()
-        conn.close()
+    cursor.execute(
+        """
+        SELECT m.Food_ID, m.Food_Name, m.Price, r.Restaurant_ID, r.Restaurant_Name
+        FROM Menu_Master m
+        JOIN Restaurant_Master r ON m.Restaurant_ID = r.Restaurant_ID
+        WHERE m.Food_ID = %s
+        """,
+        (food_id,),
+    )
+    item = cursor.fetchone()
+    record_perf_metric(sql_ms=(perf_time.perf_counter() - t0) * 1000)
 
     if not student:
         return {"ok": False, "error": f"No student found with Stu_ID {stu_id}"}
@@ -312,6 +316,7 @@ def preview_campus_order(stu_id, food_id, quantity, slot_id, drop_zone, current_
     unit_price = float(item["Price"])
     food_total = unit_price * quantity
     grand_total = food_total + RUNNER_FEE
+    slot = BREAK_SLOTS[slot_id]
 
     return {
         "ok": True,
@@ -335,21 +340,48 @@ def preview_campus_order(stu_id, food_id, quantity, slot_id, drop_zone, current_
     }
 
 
-def place_campus_order(stu_id, food_id, quantity, slot_id, drop_zone, current_time=None):
-    preview = preview_campus_order(
-        stu_id=stu_id,
-        food_id=food_id,
-        quantity=quantity,
-        slot_id=slot_id,
-        drop_zone=drop_zone,
-        current_time=current_time,
-    )
-    if not preview["ok"]:
-        return preview
+def _validate_order_inputs(quantity, slot_id, drop_zone):
+    try:
+        quantity = int(quantity)
+        slot_id = int(slot_id)
+    except (TypeError, ValueError):
+        return None, None, {"ok": False, "error": "Quantity and slot_id must be integers."}
+    if quantity <= 0:
+        return None, None, {"ok": False, "error": "Quantity must be at least 1."}
+    if drop_zone not in DROP_ZONES:
+        return None, None, {"ok": False, "error": f"Invalid drop zone. Choose from: {DROP_ZONES}"}
+    if slot_id not in BREAK_SLOTS:
+        return None, None, {"ok": False, "error": f"Invalid slot_id. Choose from: {list(BREAK_SLOTS.keys())}"}
+    return quantity, slot_id, None
+
+
+def preview_campus_order(stu_id, food_id, quantity, slot_id, drop_zone, current_time=None):
+    quantity, slot_id, err = _validate_order_inputs(quantity, slot_id, drop_zone)
+    if err:
+        return err
 
     conn = get_connection()
-    cursor = conn.cursor()
+    cursor = conn.cursor(dictionary=True)
     try:
+        return _build_order_preview(cursor, stu_id, food_id, quantity, slot_id, drop_zone)
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def place_campus_order(stu_id, food_id, quantity, slot_id, drop_zone, current_time=None):
+    quantity, slot_id, err = _validate_order_inputs(quantity, slot_id, drop_zone)
+    if err:
+        return err
+
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        preview = _build_order_preview(cursor, stu_id, food_id, quantity, slot_id, drop_zone)
+        if not preview["ok"]:
+            return preview
+
+        t0 = perf_time.perf_counter()
         cursor.execute(
             """
             INSERT INTO Order_Master (
@@ -372,6 +404,7 @@ def place_campus_order(stu_id, food_id, quantity, slot_id, drop_zone, current_ti
             ),
         )
         conn.commit()
+        record_perf_metric(sql_ms=(perf_time.perf_counter() - t0) * 1000)
         order_id = cursor.lastrowid
         return {
             **preview,
@@ -418,8 +451,11 @@ def get_orders(stu_id=None):
             query += " WHERE o.Stu_ID = %s"
             params = (stu_id,)
         query += " ORDER BY o.Order_ID DESC"
+        t0 = perf_time.perf_counter()
         cursor.execute(query, params)
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+        record_perf_metric(sql_ms=(perf_time.perf_counter() - t0) * 1000)
+        return rows
     finally:
         cursor.close()
         conn.close()
@@ -482,8 +518,11 @@ def get_timetable(stu_id=None):
                 t.Start_Time,
                 t.Entry_ID
         """
+        t0 = perf_time.perf_counter()
         cursor.execute(query, params)
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+        record_perf_metric(sql_ms=(perf_time.perf_counter() - t0) * 1000)
+        return rows
     finally:
         cursor.close()
         conn.close()
@@ -534,6 +573,71 @@ def add_timetable_entry(stu_id, day_of_week, subject_name, start_time, end_time,
         return {"ok": False, "error": f"No student found with Stu_ID {stu_id}."}
     except mysql.connector.Error as err:
         return {"ok": False, "error": f"Database error: {err.msg}"}
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def add_timetable_entries_bulk(stu_id, entries):
+    """Insert multiple validated timetable entries in a single batch transaction."""
+    rows = []
+    errors = []
+    for item in entries:
+        day_of_week = item.get("day_of_week", "")
+        entry_type = item.get("entry_type", "Lecture")
+        subject_name = item.get("subject_name", "")
+        location = item.get("location", "")
+        start_t = _parse_hhmm(item.get("start_time", ""))
+        end_t = _parse_hhmm(item.get("end_time", ""))
+
+        if day_of_week not in DAYS_OF_WEEK:
+            errors.append(f"Invalid day: {day_of_week}")
+            continue
+        if entry_type not in ENTRY_TYPES:
+            errors.append(f"Invalid entry type: {entry_type}")
+            continue
+        if not subject_name.strip():
+            errors.append("Subject or activity name is required.")
+            continue
+        if not start_t or not end_t or start_t >= end_t:
+            errors.append(f"Invalid time range for '{subject_name.strip()}'.")
+            continue
+
+        rows.append(
+            (
+                stu_id,
+                day_of_week,
+                subject_name.strip(),
+                start_t.strftime("%H:%M:%S"),
+                end_t.strftime("%H:%M:%S"),
+                location.strip(),
+                entry_type,
+            )
+        )
+
+    if not rows:
+        return {"ok": False, "saved": 0, "errors": errors, "error": errors[0] if errors else "No valid entries."}
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        t0 = perf_time.perf_counter()
+        cursor.executemany(
+            """
+            INSERT INTO Timetable_Master (
+                Stu_ID, Day_Of_Week, Subject_Name, Start_Time, End_Time, Location, Entry_Type
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            rows,
+        )
+        conn.commit()
+        record_perf_metric(sql_ms=(perf_time.perf_counter() - t0) * 1000)
+        return {"ok": True, "saved": len(rows), "errors": errors}
+    except mysql.connector.IntegrityError:
+        return {"ok": False, "saved": 0, "errors": errors, "error": f"No student found with Stu_ID {stu_id}."}
+    except mysql.connector.Error as err:
+        return {"ok": False, "saved": 0, "errors": errors, "error": f"Database error: {err.msg}"}
     finally:
         cursor.close()
         conn.close()

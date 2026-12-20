@@ -57,6 +57,12 @@
     importedItems: [],
     selectedFoodId: null,
     selectedBreakKey: null,
+    loaded: {
+      colleges: false,
+      menu: false,
+      orders: false,
+      timetable: false,
+    },
   };
 
   function showToast(message, isError = false) {
@@ -116,6 +122,10 @@
         document.getElementById(`win-${pageId}-title`)?.focus();
       }
     };
+
+    if (state.currentUser) {
+      ensurePageData(pageId).catch((err) => showToast(err.message, true));
+    }
 
     if (!document.startViewTransition) {
       applyActivePage(pageId);
@@ -197,6 +207,9 @@
       });
       document.getElementById("login-form").hidden = mode !== "login";
       document.getElementById("register-form").hidden = mode !== "register";
+      if (mode === "register" && !state.loaded.colleges) {
+        ensureCollegesLoaded().catch((err) => showToast(err.message, true));
+      }
     });
   });
 
@@ -715,10 +728,32 @@
   }
 
   // ---------------- Data Loading ----------------
+  async function ensureCollegesLoaded() {
+    if (state.loaded.colleges) return;
+    const colRes = await api("/api/colleges");
+    state.colleges = colRes.colleges;
+    state.loaded.colleges = true;
+    renderCollegesDropdown();
+  }
+
+  async function ensureMenuLoaded() {
+    if (state.loaded.menu) return;
+    const [restRes, menuRes] = await Promise.all([
+      api("/api/restaurants"),
+      api("/api/menu"),
+    ]);
+    state.restaurants = restRes.restaurants;
+    state.menu = menuRes.menu;
+    state.loaded.menu = true;
+    renderRestaurants();
+    renderMenu();
+  }
+
   async function refreshOrders() {
     if (!state.currentUser) return;
     const res = await api(`/api/orders?stu_id=${state.currentUser.Stu_ID}`);
     state.orders = res.orders;
+    state.loaded.orders = true;
     renderOrders();
   }
 
@@ -726,34 +761,48 @@
     if (!state.currentUser) return;
     const res = await api(`/api/timetable?stu_id=${state.currentUser.Stu_ID}`);
     state.timetable = res.timetable;
+    state.loaded.timetable = true;
     renderTimetable();
     if (state.meta) renderSlots();
   }
 
+  async function ensurePageData(pageId) {
+    if (!state.currentUser || !state.meta?.db_connected) return;
+    if (pageId === "order") {
+      await ensureMenuLoaded();
+      renderSlots();
+    } else if (pageId === "orders" && !state.loaded.orders) {
+      await refreshOrders();
+    } else if (pageId === "timetable" && !state.loaded.timetable) {
+      await refreshTimetable();
+    }
+  }
+
   async function loadStudentWorkspace() {
     if (!state.currentUser) return;
-    await api("/api/timetable/clear", {
-      method: "POST",
-      body: JSON.stringify({ stu_id: state.currentUser.Stu_ID }),
-    });
-
-    const [restRes, menuRes, ordRes] = await Promise.all([
-      api("/api/restaurants"),
-      api("/api/menu"),
-      api(`/api/orders?stu_id=${state.currentUser.Stu_ID}`),
-    ]);
-
-    state.restaurants = restRes.restaurants;
-    state.menu = menuRes.menu;
-    state.orders = ordRes.orders;
     state.timetable = [];
     state.selectedBreakKey = null;
+    state.loaded.orders = false;
+    state.loaded.timetable = true;
 
+    const activePage = getPageFromHash();
+    const tasks = [
+      api("/api/timetable/clear", {
+        method: "POST",
+        body: JSON.stringify({ stu_id: state.currentUser.Stu_ID }),
+      }),
+    ];
+
+    if (activePage === "order") {
+      tasks.push(ensureMenuLoaded());
+    } else if (activePage === "orders") {
+      tasks.push(refreshOrders());
+    }
+
+    await Promise.all(tasks);
     renderSlots();
-    renderRestaurants();
-    renderMenu();
     renderTimetable();
-    renderOrders();
+    if (activePage === "orders") renderOrders();
   }
 
   async function initApp() {
@@ -780,12 +829,10 @@
       dbStatusEl.className = "status-pill status-ok";
       dbAlertEl.hidden = true;
 
-      const colRes = await api("/api/colleges");
-      state.colleges = colRes.colleges;
-      renderCollegesDropdown();
-
       if (state.currentUser) {
         await loadStudentWorkspace();
+      } else {
+        await ensureCollegesLoaded();
       }
     } catch (err) {
       dbStatusEl.textContent = "Server Error";

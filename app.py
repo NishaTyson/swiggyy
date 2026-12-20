@@ -5,10 +5,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import threading
+import time as perf_time
 from urllib.parse import parse_qs, urlparse
 import mysql.connector
 
-from db import get_connection, get_restaurants
+from db import (
+    get_connection,
+    get_perf_metrics,
+    get_restaurants,
+    reset_perf_metrics,
+)
 from timetable_parser import detect_break_timings, parse_timetable_file, parse_timetable_text
 from campus_break import (
     BREAK_SLOTS,
@@ -16,6 +23,7 @@ from campus_break import (
     DROP_ZONES,
     ENTRY_TYPES,
     RUNNER_FEE,
+    add_timetable_entries_bulk,
     add_timetable_entry,
     cancel_campus_order,
     clear_student_timetable,
@@ -74,13 +82,25 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         print(f"[{self.log_date_time_string()}] {format % args}")
 
-    def _send_json(self, status_code, payload):
+    def _send_json(self, status_code, payload, total_ms=None):
         body = json.dumps(payload, cls=CustomJSONEncoder).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if total_ms is not None:
+            self.send_header("X-Response-Time-Ms", f"{total_ms:.1f}")
         self.end_headers()
         self.wfile.write(body)
+
+    def _log_perf(self, method, path, status_code, start_ts):
+        total_ms = (perf_time.perf_counter() - start_ts) * 1000
+        metrics = get_perf_metrics()
+        print(
+            f"[PERF] {method} {path} -> {status_code} "
+            f"total={total_ms:.1f}ms conn={metrics['conn_ms']}ms "
+            f"sql={metrics['sql_ms']}ms cache={metrics['cache_hit']}"
+        )
+        return total_ms
 
     def _read_json_body(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -130,6 +150,9 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
         if path in ("/health", "/api/health"):
             return self._send_json(200, {"ok": True, "status": "healthy"})
 
+        reset_perf_metrics()
+        req_start = perf_time.perf_counter()
+
         try:
             if path == "/api/meta":
                 db_ok, db_err = _check_db_health()
@@ -142,6 +165,7 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
                     }
                     for sid, info in BREAK_SLOTS.items()
                 ]
+                total_ms = self._log_perf("GET", path, 200, req_start)
                 return self._send_json(
                     200,
                     {
@@ -154,32 +178,44 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
                         "entry_types": ENTRY_TYPES,
                         "runner_fee": RUNNER_FEE,
                     },
+                    total_ms=total_ms,
                 )
 
             if path == "/api/colleges":
-                return self._send_json(200, {"ok": True, "colleges": get_colleges()})
+                colleges = get_colleges()
+                total_ms = self._log_perf("GET", path, 200, req_start)
+                return self._send_json(200, {"ok": True, "colleges": colleges}, total_ms=total_ms)
 
             if path == "/api/restaurants":
-                return self._send_json(200, {"ok": True, "restaurants": get_restaurants()})
+                restaurants = get_restaurants()
+                total_ms = self._log_perf("GET", path, 200, req_start)
+                return self._send_json(200, {"ok": True, "restaurants": restaurants}, total_ms=total_ms)
 
             if path == "/api/menu":
                 rest_id = query.get("restaurant_id", [None])[0]
                 rid = int(rest_id) if rest_id else None
-                return self._send_json(200, {"ok": True, "menu": get_full_menu(rid)})
+                menu = get_full_menu(rid)
+                total_ms = self._log_perf("GET", path, 200, req_start)
+                return self._send_json(200, {"ok": True, "menu": menu}, total_ms=total_ms)
 
             if path == "/api/orders":
                 stu_id = query.get("stu_id", [None])[0]
                 sid = int(stu_id) if stu_id else None
-                return self._send_json(200, {"ok": True, "orders": get_orders(sid)})
+                orders = get_orders(sid)
+                total_ms = self._log_perf("GET", path, 200, req_start)
+                return self._send_json(200, {"ok": True, "orders": orders}, total_ms=total_ms)
 
             if path == "/api/timetable":
                 stu_id = query.get("stu_id", [None])[0]
                 sid = int(stu_id) if stu_id else None
-                return self._send_json(200, {"ok": True, "timetable": get_timetable(sid)})
+                timetable = get_timetable(sid)
+                total_ms = self._log_perf("GET", path, 200, req_start)
+                return self._send_json(200, {"ok": True, "timetable": timetable}, total_ms=total_ms)
 
             return self._send_json(404, {"ok": False, "error": "Endpoint not found"})
         except mysql.connector.Error as err:
-            return self._send_json(503, {"ok": False, "error": f"Database error: {err.msg}"})
+            total_ms = self._log_perf("GET", path, 503, req_start)
+            return self._send_json(503, {"ok": False, "error": f"Database error: {err.msg}"}, total_ms=total_ms)
         except ValueError:
             return self._send_json(400, {"ok": False, "error": "Invalid query parameter"})
 
@@ -253,30 +289,15 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
                 if not stu_id or not isinstance(entries, list) or not entries:
                     return self._send_json(400, {"ok": False, "error": "stu_id and non-empty entries list are required."})
 
-                saved = 0
-                errors = []
-                for item in entries:
-                    res = add_timetable_entry(
-                        stu_id=stu_id,
-                        day_of_week=item.get("day_of_week", ""),
-                        subject_name=item.get("subject_name", ""),
-                        start_time=item.get("start_time", ""),
-                        end_time=item.get("end_time", ""),
-                        location=item.get("location", ""),
-                        entry_type=item.get("entry_type", "Lecture"),
-                    )
-                    if res.get("ok"):
-                        saved += 1
-                    else:
-                        errors.append(res.get("error", "Failed to save entry"))
-
+                bulk_res = add_timetable_entries_bulk(stu_id, entries)
+                saved = bulk_res.get("saved", 0)
                 return self._send_json(
                     201 if saved > 0 else 400,
                     {
                         "ok": saved > 0,
                         "saved": saved,
-                        "errors": errors,
-                        "message": f"Saved {saved} timetable entries!",
+                        "errors": bulk_res.get("errors", []),
+                        "message": f"Saved {saved} timetable entries!" if saved > 0 else bulk_res.get("error", "Failed to save entries"),
                     },
                 )
 
@@ -308,21 +329,20 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
                 ])
                 entries = parse_timetable_text(sample_text)
                 breaks, matching_slots = detect_break_timings(entries)
-                to_save = entries + [b for b in breaks if b.get("source") == "Detected Gap"]
+                to_save = [
+                    {
+                        "day_of_week": item["day_of_week"],
+                        "subject_name": item["subject_name"],
+                        "start_time": item["start_time"],
+                        "end_time": item["end_time"],
+                        "location": item.get("location", "AB-1"),
+                        "entry_type": item["entry_type"],
+                    }
+                    for item in (entries + [b for b in breaks if b.get("source") == "Detected Gap"])
+                ]
 
-                saved = 0
-                for item in to_save:
-                    res = add_timetable_entry(
-                        stu_id=stu_id,
-                        day_of_week=item["day_of_week"],
-                        subject_name=item["subject_name"],
-                        start_time=item["start_time"],
-                        end_time=item["end_time"],
-                        location=item.get("location", "AB-1"),
-                        entry_type=item["entry_type"],
-                    )
-                    if res.get("ok"):
-                        saved += 1
+                bulk_res = add_timetable_entries_bulk(stu_id, to_save)
+                saved = bulk_res.get("saved", 0)
 
                 return self._send_json(
                     201 if saved > 0 else 400,
@@ -385,10 +405,21 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
             return self._send_json(400, {"ok": False, "error": "Invalid numeric field in request"})
 
 
+def _warmup_pool_and_cache():
+    """Warm up the connection pool and static reference caches in the background."""
+    try:
+        get_colleges()
+        get_restaurants()
+        get_full_menu()
+    except Exception as exc:
+        print(f"[WARMUP] Skipped or failed: {exc}")
+
+
 def run_server(host=None, port=None):
     bind_host = host or os.getenv("HOST", "0.0.0.0")
     bind_port = int(port if port is not None else os.getenv("PORT", "8000"))
     server = ThreadingHTTPServer((bind_host, bind_port), CampusBreakHandler)
+    threading.Thread(target=_warmup_pool_and_cache, daemon=True).start()
     print(f"Campus Break Web App running on {bind_host}:{bind_port}")
     try:
         server.serve_forever()
