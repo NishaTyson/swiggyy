@@ -1,3 +1,32 @@
+# Environment & secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+credentials.json
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache & build artifacts
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# OS & IDE temporary files
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.vscode/
+.idea/

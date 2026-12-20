@@ -1,7 +1,9 @@
 import io
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from PIL import Image
@@ -139,21 +141,36 @@ foreach ($line in $result.Lines) {
 
 def extract_text_from_image_bytes(raw_bytes):
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-    # Upscale small screenshots for cleaner Windows OCR recognition
+    # Upscale small screenshots for cleaner OCR recognition
     if img.width < 1000:
         scale = max(2, 1000 // max(img.width, 1))
         img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
 
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-        tmp_png = Path(tf.name)
-    try:
-        img.save(tmp_png, format="PNG")
-        return _run_windows_ocr(tmp_png)
-    finally:
+    if sys.platform == "win32":
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tmp_png = Path(tf.name)
         try:
-            tmp_png.unlink(missing_ok=True)
-        except OSError:
-            pass
+            img.save(tmp_png, format="PNG")
+            return _run_windows_ocr(tmp_png)
+        finally:
+            try:
+                tmp_png.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if shutil.which("tesseract"):
+        try:
+            import pytesseract
+        except ImportError as exc:
+            raise RuntimeError(
+                "pytesseract is not installed. Install dependencies from requirements.txt or upload a text-based PDF."
+            ) from exc
+        return pytesseract.image_to_string(img).strip()
+
+    raise RuntimeError(
+        "Image OCR is not available in this Linux environment because the 'tesseract' binary is not installed. "
+        "Please upload a text-based PDF timetable or add entries manually."
+    )
 
 
 def extract_text_from_pdf_bytes(raw_bytes):

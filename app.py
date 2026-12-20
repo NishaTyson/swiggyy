@@ -3,6 +3,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 import mysql.connector
@@ -88,7 +89,7 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
-    def _serve_static(self, rel_path):
+    def _serve_static(self, rel_path, head_only=False):
         target = (STATIC_DIR / rel_path).resolve()
         if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
             self._send_json(404, {"ok": False, "error": "Not found"})
@@ -99,7 +100,23 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        if not head_only:
+            self.wfile.write(content)
+
+    def do_HEAD(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/" or path == "/index.html":
+            return self._serve_static("index.html", head_only=True)
+        if path in ("/styles.css", "/app.js"):
+            return self._serve_static(path.lstrip("/"), head_only=True)
+        if path in ("/health", "/api/health"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -110,6 +127,8 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
             return self._serve_static("index.html")
         if path in ("/styles.css", "/app.js"):
             return self._serve_static(path.lstrip("/"))
+        if path in ("/health", "/api/health"):
+            return self._send_json(200, {"ok": True, "status": "healthy"})
 
         try:
             if path == "/api/meta":
@@ -222,7 +241,10 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
                 except Exception:
                     return self._send_json(400, {"ok": False, "error": "Invalid base64 file encoding."})
 
-                parsed_tt = parse_timetable_file(filename, raw_bytes)
+                try:
+                    parsed_tt = parse_timetable_file(filename, raw_bytes)
+                except (RuntimeError, ValueError, OSError) as err:
+                    return self._send_json(400, {"ok": False, "error": str(err)})
                 return self._send_json(200, {"ok": True, **parsed_tt})
 
             if path == "/api/timetable/bulk":
@@ -363,9 +385,11 @@ class CampusBreakHandler(BaseHTTPRequestHandler):
             return self._send_json(400, {"ok": False, "error": "Invalid numeric field in request"})
 
 
-def run_server(host="127.0.0.1", port=8000):
-    server = ThreadingHTTPServer((host, port), CampusBreakHandler)
-    print(f"Campus Break Web App running at http://{host}:{port}")
+def run_server(host=None, port=None):
+    bind_host = host or os.getenv("HOST", "0.0.0.0")
+    bind_port = int(port if port is not None else os.getenv("PORT", "8000"))
+    server = ThreadingHTTPServer((bind_host, bind_port), CampusBreakHandler)
+    print(f"Campus Break Web App running on {bind_host}:{bind_port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

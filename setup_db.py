@@ -2,19 +2,34 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 import mysql.connector
+from mysql.connector import errorcode
 from campus_break import RUNNER_FEE
+from db import get_db_config
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 
 def get_server_connection():
-    return mysql.connector.connect(
-        host=os.getenv("MYSQL_HOST", "localhost"),
-        user=os.getenv("MYSQL_USER", "root"),
-        password=os.getenv("MYSQL_PASSWORD", "hi@123"),
-    )
+    config = get_db_config(include_database=True)
+    db_name = config["database"]
+    try:
+        return mysql.connector.connect(**config)
+    except mysql.connector.Error as err:
+        if err.errno != errorcode.ER_BAD_DB_ERROR:
+            raise
+        base_config = get_db_config(include_database=False)
+        conn = mysql.connector.connect(**base_config)
+        cursor = conn.cursor()
+        try:
+            safe_db = db_name.replace("`", "``")
+            cursor.execute(f"CREATE DATABASE IF NOT EXISTS `{safe_db}`")
+            cursor.execute(f"USE `{safe_db}`")
+            conn.commit()
+        finally:
+            cursor.close()
+        return conn
 
 
 def setup_database(reset=False):
@@ -145,7 +160,7 @@ def setup_database(reset=False):
             )
             conn.commit()
 
-        print("Database 'swiggy' schema and sample data are ready!")
+        print(f"Database '{os.environ['DB_NAME']}' schema and sample data are ready!")
     finally:
         cursor.close()
         conn.close()

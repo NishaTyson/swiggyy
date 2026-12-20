@@ -1,5 +1,4 @@
-CREATE DATABASE IF NOT EXISTS swiggy;
-USE swiggy;
+-- Run against your target MySQL database (e.g. `USE swiggy;` locally, or your cloud MYSQL_DATABASE).
 
 CREATE TABLE IF NOT EXISTS College_Master (
     College_ID INT AUTO_INCREMENT PRIMARY KEY,
